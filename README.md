@@ -85,7 +85,7 @@ agentgateway/
 ├── setup_iptables.sh           # 一次性 root 设置脚本
 ├── start.sh                    # 生命周期管理
 ├── agw-admit.sh                # Agent cgroup 纳入
-├── agw-env.sh                  # 共享环境（PATH、sudo 密码、平台检测）
+├── agw-env.sh                  # 共享环境（PATH、平台检测、agw_sudo）
 ├── setup_v25.sh                # V25 一次性 root 设置（cgroup v2 + BPF-LSM）
 ├── specs/                      # 方案 spec
 ├── bpf/                        # BPF-LSM/uprobe 代码（V25 BPF-LSM 已实现）
@@ -236,13 +236,8 @@ tail -f audit/audit.jsonl | python3 -m json.tool
 ## V25 端到端验证（6.6 内核 / cgroup v2 + BPF-LSM）
 
 > V25 在 V20 基础上增加 BPF-LSM 内核级审计。`start.sh` 自动检测平台，以下步骤在 V25 / 6.6.0 内核 / cgroup v2 统一层上验证通过。
-> 脚本自动从 `.agw_sudo_pass` 文件读取 sudo 密码（首次使用前创建），无需手动 export。
-
-> **首次配置**：V25 需要 sudo 权限执行 cgroup/BPF 操作。创建密码文件：
-> ```bash
-> echo -n '你的sudo密码' > .agw_sudo_pass && chmod 600 .agw_sudo_pass
-> ```
-> （`.agw_sudo_pass` 已加入 `.gitignore`，不会被提交。）
+> `agw-admit.sh` 通过 agent_lsm daemon 的 IPC socket (`/run/agentgateway/admit.sock`) 完成 agent 注册，无需 sudo 密码。
+> `start.sh` 的 setup 操作（iptables、BPF-LSM 加载）仍需 sudo，使用 `sudo -n`（非交互式）。
 
 ### 0. 构建（V25 额外需 BPF 工具链）
 

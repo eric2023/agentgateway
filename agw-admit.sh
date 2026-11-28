@@ -19,7 +19,7 @@
 
 set -e
 
-# ─── shared environment (PATH, AGW_SUDO_PASS, platform detection, agw_sudo) ─
+# ─── shared environment (PATH, platform detection, agw_sudo) ──────────────
 AGW_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$AGW_DIR/agw-env.sh"
 
@@ -158,34 +158,56 @@ if is_cgroup_v2; then
     # ── V25: cgroup v2 unified ──
     # Create a per-agent cgroup under /sys/fs/cgroup/agentgateway/agents/<agent-id>/
     # and move this process into it. The BPF-LSM identity_map is keyed by cgroup
-    # id, populated by bpf/agent_admit (which needs root — run via sudo if the
-    # BPF-LSM loader is active). The iptables-legacy rule matches cgroup path
-    # "agentgateway" so any process in this subtree gets redirected.
+    # id. The agent_lsm daemon (root) serves an IPC socket at
+    # /run/agentgateway/admit.sock — agw-admit.sh sends a JSON ADMIT request
+    # and the daemon writes identity_map + moves the PID, all as root.
+    # No sudo, no password file needed.
     AGENT_CG="$CGROUP_V2_AGW/$AGENT_ID"
-    # cgroup v2: writing cgroup.procs requires root (CAP_SYS_ADMIN) when moving
-    # across cgroup hierarchies (current process is under user.slice, target is
-    # under agentgateway/). The agent_admit helper writes identity_map AND moves
-    # the PID into the cgroup in one root call. Both need sudo.
-    ADMIT_BIN="$AGW_DIR/bpf/agent_admit"
-    if mkdir -p "$AGENT_CG" 2>/dev/null; then
-        if [[ -x "$ADMIT_BIN" ]] && agw_sudo_ok; then
-            # agent_admit: <name> <agent-id> <session-id> <app> [pid...]
-            # It creates the cgroup, writes identity_map, and moves the PID.
-            agw_sudo "$ADMIT_BIN" "$AGENT_ID" "$AGENT_ID" "$SESSION_ID" "$APP_NAME" $$ 2>/dev/null \
-                && echo "[agw-admit] BPF-LSM identity registered + cgroup joined" \
-                || echo "[agw-admit] WARNING: agent_admit failed (run agent_lsm loader?)" >&2
+    AGW_SOCK="/run/agentgateway/admit.sock"
+
+    if [[ -S "$AGW_SOCK" ]]; then
+        # ── IPC path: agent_lsm daemon is running ──
+        # Send JSON ADMIT request via Unix socket. Response: {"ok":true,"cgroup_id":N}
+        ADMIT_RESP=$(AGW_SOCK="$AGW_SOCK" AGENT_ID="$AGENT_ID" SESSION_ID="$SESSION_ID" \
+            APP_NAME="$APP_NAME" AGW_PID="$$" python3 -c '
+import socket, json, os
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.settimeout(5)
+    s.connect(os.environ["AGW_SOCK"])
+    req = json.dumps({"cmd":"ADMIT","agent_id":os.environ["AGENT_ID"],
+        "session_id":os.environ["SESSION_ID"],"app_name":os.environ["APP_NAME"],
+        "cgroup":os.environ["AGENT_ID"],"pid":int(os.environ["AGW_PID"])})
+    s.sendall((req+"\n").encode())
+    print(s.recv(1024).decode().strip())
+    s.close()
+except Exception as e:
+    print(json.dumps({"ok":False,"error":str(e)}))
+' 2>/dev/null) || true
+
+        if [[ "$ADMIT_RESP" == *'"ok":true'* ]]; then
+            echo "[agw-admit] BPF-LSM identity registered + cgroup joined (via IPC)"
             ADMitted="yes"
-            CGROUP_DESC="$AGENT_CG (cgroup v2 + BPF-LSM)"
-        elif agw_sudo_ok; then
-            agw_sudo bash -c "echo $$ > '$AGENT_CG/cgroup.procs'" 2>/dev/null \
-                && ADMitted="yes" \
-                || echo "[agw-admit] WARNING: cannot write cgroup.procs" >&2
-            CGROUP_DESC="$AGENT_CG (cgroup v2, no BPF-LSM identity)"
+            CGROUP_DESC="$AGENT_CG (cgroup v2 + BPF-LSM, IPC)"
         else
-            echo "[agw-admit] NOTE: sudo required for cgroup v2 join + BPF-LSM identity" >&2
-            echo "[agw-admit] Without sudo, traffic will NOT be redirected (iptables matches cgroup)" >&2
-            echo "[agw-admit] Create .agw_sudo_pass file or run: sudo -v" >&2
-            CGROUP_DESC="$AGENT_CG (cgroup v2, needs sudo)"
+            echo "[agw-admit] WARNING: IPC admit failed: ${ADMIT_RESP:-no response}" >&2
+            echo "[agw-admit] Is agent_lsm running? Check: ./start.sh status" >&2
+            CGROUP_DESC="$AGENT_CG (cgroup v2, IPC failed)"
+        fi
+    elif mkdir -p "$AGENT_CG" 2>/dev/null; then
+        # ── Fallback: no daemon, try direct cgroup.procs write (V20-style) ──
+        # This works on V20 (cgroup v1, tasks file is world-writable) but
+        # on V25 it requires sudo (cross-hierarchy cgroup move).
+        # No AGW_SUDO_PASS — if sudo -n fails, admit fails.
+        if echo "$$" > "$AGENT_CG/cgroup.procs" 2>/dev/null; then
+            ADMitted="yes"
+            CGROUP_DESC="$AGENT_CG (cgroup v2, no BPF-LSM)"
+        elif sudo -n bash -c "echo $$ > '$AGENT_CG/cgroup.procs'" 2>/dev/null; then
+            ADMitted="yes"
+            CGROUP_DESC="$AGENT_CG (cgroup v2, no BPF-LSM, sudo)"
+        else
+            echo "[agw-admit] WARNING: cannot write cgroup.procs (need agent_lsm daemon or sudo)" >&2
+            CGROUP_DESC="$AGENT_CG (cgroup v2, needs daemon)"
         fi
     else
         echo "[agw-admit] WARNING: cannot create $AGENT_CG" >&2
@@ -209,5 +231,4 @@ echo "[agentgateway] Cgroup:     $CGROUP_DESC"
 echo "[agentgateway] Admitted:   $ADMitted"
 echo "[agentgateway] Command:    $@"
 echo "[agentgateway] ─────────────────────────────────"
-
 exec "$@"

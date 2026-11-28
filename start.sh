@@ -32,7 +32,7 @@ PROXY_PORT=8444
 
 mkdir -p "$LOG_DIR"
 
-# ─── shared environment (PATH, AGW_SUDO_PASS, platform detection, agw_sudo) ─
+# ─── shared environment (PATH, platform detection, agw_sudo) ──────────────
 source "$PROJECT_DIR/agw-env.sh"
 
 # Wait for a TCP port to become connectable (replaces fixed sleep, C20)
@@ -187,8 +187,10 @@ do_stop() {
         sleep 1
         agw_sudo pkill -KILL -x strace 2>/dev/null || true
         agw_sudo pkill -KILL -x agent_lsm 2>/dev/null || true
-        # Clean up pinned BPF maps so the next start doesn't hit stale pins
+        # Clean up pinned BPF maps + IPC socket so the next start is clean
         agw_sudo rm -rf /sys/fs/bpf/agentgateway 2>/dev/null || true
+        # Clean up IPC socket (agent_lsm unlink on exit, but be safe)
+        agw_sudo rm -f /run/agentgateway/admit.sock 2>/dev/null || true
     fi
 }
 do_start() {
@@ -330,6 +332,12 @@ do_status() {
     if is_v25; then
         if agw_sudo kill -0 "$(cat "$BPF_LSM_PIDFILE" 2>/dev/null)" 2>/dev/null; then
             echo "[start.sh] BPF-LSM: running (pid=$(cat "$BPF_LSM_PIDFILE"))"
+            # Show IPC socket status (non-root admission path)
+            if [[ -S /run/agentgateway/admit.sock ]]; then
+                echo "[start.sh] IPC socket: /run/agentgateway/admit.sock (ready)"
+            else
+                echo "[start.sh] IPC socket: not found (admission needs sudo fallback)"
+            fi
         else
             echo "[start.sh] BPF-LSM: stopped"
         fi

@@ -5,11 +5,15 @@
 # Shared environment setup for AgentGateway scripts (start.sh, agw-admit.sh).
 # Sourced at the top of each script. Handles:
 #   - PATH (cargo, BPF toolchain)
-#   - AGW_SUDO_PASS (from env or .agw_sudo_pass file)
 #   - Platform detection (V20 cgroup v1 vs V25 cgroup v2)
-#   - agw_sudo() helper
+#   - agw_sudo() helper (for one-time setup only)
 #
 # This file is sourced, not executed directly.
+#
+# NOTE: AGW_SUDO_PASS and .agw_sudo_pass have been REMOVED. Agent admission
+# on V25 now uses the agent_lsm daemon IPC socket (/run/agentgateway/admit.sock)
+# — no sudo, no password, no password file. start.sh still uses sudo for one-time
+# setup (iptables, BPF-LSM load, audit_consumer), via agw_sudo().
 
 # ─── Resolve project directory ──────────────────────────────────────────────
 # When sourced, ${BASH_SOURCE[0]} points to this file.
@@ -35,18 +39,6 @@ if [[ -d "$_AGW_TOOLCHAIN/usr/bin" ]]; then
 fi
 export PATH
 
-# ─── AGW_SUDO_PASS: from env or .agw_sudo_pass file ────────────────────────
-# V25 scripts need sudo for cgroup/BPF operations. The password can be set
-# via the AGW_SUDO_PASS env var or stored in .agw_sudo_pass (gitignored).
-# V20 scripts don't need sudo (cgroup v1 tasks is chmod 666), so this is
-# only used on V25.
-if [[ -z "${AGW_SUDO_PASS:-}" ]]; then
-    if [[ -f "$AGW_PROJECT_DIR/.agw_sudo_pass" ]]; then
-        AGW_SUDO_PASS="$(cat "$AGW_PROJECT_DIR/.agw_sudo_pass" 2>/dev/null || true)"
-        export AGW_SUDO_PASS
-    fi
-fi
-
 # ─── Platform detection ────────────────────────────────────────────────────
 # V25: cgroup v2 unified (/sys/fs/cgroup is cgroup2fs) → iptables-legacy + BPF-LSM
 # V20: cgroup v1 net_cls (/sys/fs/cgroup/net_cls/) → iptables-legacy
@@ -55,21 +47,16 @@ is_cgroup_v2() {
 }
 is_v25() { is_cgroup_v2; }
 
-# ─── sudo wrapper ───────────────────────────────────────────────────────────
-# Uses AGW_SUDO_PASS (sudo -S) if set, else plain sudo (interactive or cached).
+# ─── sudo wrapper (one-time setup only) ─────────────────────────────────────
+# Used by start.sh for setup operations (iptables, BPF-LSM load, audit_consumer).
+# Tries sudo -n first (NOPASSWD or cached). If that fails, falls back to plain
+# sudo (may prompt via polkit GUI on UOS/DDE). This is acceptable for one-time
+# setup; agw-admit.sh does NOT use this — it uses the IPC socket instead.
 agw_sudo() {
-    if [[ -n "${AGW_SUDO_PASS:-}" ]]; then
-        printf '%s\n' "$AGW_SUDO_PASS" | sudo -S -p '' "$@"
-    else
-        sudo "$@"
-    fi
+    sudo -n "$@" 2>/dev/null || sudo "$@"
 }
 
-# Check if sudo is available non-interactively (password or NOPASSWD)
+# Check if sudo is available non-interactively (NOPASSWD or cached credentials)
 agw_sudo_ok() {
-    if [[ -n "${AGW_SUDO_PASS:-}" ]]; then
-        printf '%s\n' "$AGW_SUDO_PASS" | sudo -S -p '' true 2>/dev/null
-    else
-        sudo -n true 2>/dev/null
-    fi
+    sudo -n true 2>/dev/null
 }
