@@ -61,22 +61,40 @@ pub fn lookup_peer(peer_port: u16, peer_ip: IpAddr, orig_dst: SocketAddr) -> Pee
     // Find PID by scanning process fd tables.
     // iptables REDIRECT creates a kernel-internal socket entry in /proc/net/tcp
     // that has no owning process fd, so matching by local_port alone fails.
-    // Instead, match by the original destination (orig_dst): the client's real
-    // socket has remote=orig_dst, and we find it by scanning process fds.
-    let pid = match find_pid_by_orig_dst(orig_dst, peer_ip) {
+    // Instead, match by the original destination (orig_dst) AND peer_port: the
+    // client's real socket has remote=orig_dst and local_port=peer_port, which
+    // uniquely identifies it even when multiple processes connect to the same
+    // destination simultaneously.
+    let pid = match find_pid_by_orig_dst(orig_dst, peer_ip, peer_port) {
         Some(p) => p,
         None => return (None, None, None, None, None),
     };
 
+    // Read env vars from the direct process first. agw-admit.sh sets
+    // AGENTGATEWAY_APP_NAME on the launched process (e.g. curl, bash), so the
+    // direct process carries the correct attribution even when it's a tool
+    // process. Only walk the parent chain if the direct process lacks env vars.
+    let (mut app_name, mut agent_id, mut session_id) = read_env_vars(pid);
 
+    // Resolve agent process (walk parent chain) only if env vars not found
+    let (agent_pid, agent_comm) = if app_name.is_some() {
+        // Direct process has env vars — use it directly, no parent walk needed
+        let comm = read_comm(pid);
+        (Some(pid), comm)
+    } else {
+        resolve_agent_process(pid)
+    };
 
-
-    // Resolve agent process (walk parent chain)
-    let (agent_pid, agent_comm) = resolve_agent_process(pid);
-
-    // Read env vars from the resolved agent process, not the tool process (R3-9)
-    let env_pid = agent_pid.unwrap_or(pid);
-    let (mut app_name, mut agent_id, mut session_id) = read_env_vars(env_pid);
+    // If still no env vars, try reading from the resolved agent process
+    if app_name.is_none() {
+        let env_pid = agent_pid.unwrap_or(pid);
+        if env_pid != pid {
+            let (a, i, s) = read_env_vars(env_pid);
+            app_name = a;
+            agent_id = i;
+            session_id = s;
+        }
+    }
 
     // Fall back to executable basename if AGENTGATEWAY_APP_NAME not set
     if app_name.is_none() {
@@ -138,16 +156,23 @@ fn ip_to_hex(ip: IpAddr) -> String {
     }
 }
 
-/// Find which PID owns a socket connected to orig_dst from peer_ip.
-/// Scans /proc/net/tcp for ESTABLISHED entries where remote=orig_dst and local_ip=peer_ip,
-/// collects the inodes, then scans /proc/*/fd to find the owning PID.
-fn find_pid_by_orig_dst(orig_dst: SocketAddr, peer_ip: IpAddr) -> Option<i32> {
+/// Find which PID owns a socket connected to orig_dst from peer_ip:peer_port.
+/// Scans /proc/net/tcp for ESTABLISHED entries where remote=orig_dst,
+/// local_ip=peer_ip, AND local_port=peer_port, collects the inodes, then
+/// scans /proc/*/fd to find the owning PID.
+/// Matching by peer_port is critical: multiple processes may connect to the
+/// same destination simultaneously, and without the port we'd match the
+/// wrong process (misattribution).
+fn find_pid_by_orig_dst(orig_dst: SocketAddr, peer_ip: IpAddr, peer_port: u16) -> Option<i32> {
     let remote_ip_hex = ip_to_hex(orig_dst.ip());
     let remote_port_hex = format!("{:04X}", orig_dst.port());
     let local_ip_hex = ip_to_hex(peer_ip);
+    let local_port_hex = format!("{:04X}", peer_port);
     let remote_addr = format!("{}:{}", remote_ip_hex, remote_port_hex);
+    let local_addr = format!("{}:{}", local_ip_hex, local_port_hex);
 
-    // Collect inodes from /proc/net/tcp where remote=orig_dst, local_ip=peer_ip, ESTABLISHED.
+    // Collect inodes from /proc/net/tcp where remote=orig_dst,
+    // local=peer_ip:peer_port, ESTABLISHED.
     let mut target_inodes = HashSet::new();
     for proc_file in &["/proc/net/tcp", "/proc/net/tcp6"] {
         if let Ok(content) = fs::read_to_string(proc_file) {
@@ -164,9 +189,9 @@ fn find_pid_by_orig_dst(orig_dst: SocketAddr, peer_ip: IpAddr) -> Option<i32> {
                 }
                 let local = parts[1];
                 let remote = parts[2];
-                // Match remote == orig_dst and local_ip == peer_ip
+                // Match remote == orig_dst and local == peer_ip:peer_port
                 if remote.eq_ignore_ascii_case(&remote_addr)
-                    && local.split(':').next().map(|s| s.eq_ignore_ascii_case(&local_ip_hex)).unwrap_or(false)
+                    && local.eq_ignore_ascii_case(&local_addr)
                 {
                     target_inodes.insert(parts[9].to_string());
                 }
