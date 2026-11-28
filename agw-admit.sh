@@ -61,41 +61,81 @@ EOF
             exit 0
             ;;
         --list)
-            CGROUP_DIR="/sys/fs/cgroup/net_cls/agentgateway"
             echo "[agentgateway] ═══════════════════════════════════════════"
             echo "[agentgateway] Cgroup 信息"
             echo "[agentgateway] ═══════════════════════════════════════════"
-            echo "[agentgateway] 路径:       $CGROUP_DIR"
-            if [[ ! -d "$CGROUP_DIR" ]]; then
-                echo "[agentgateway] 状态:       未创建（请先运行 ./start.sh setup）"
-                exit 0
-            fi
-            echo "[agentgateway] 名称:       agentgateway"
-            classid="$(cat "$CGROUP_DIR/net_cls.classid" 2>/dev/null || echo 'N/A')"
-            echo "[agentgateway] ClassID:    $classid"
-            echo "[agentgateway] tasks 权限: $(stat -c '%a' "$CGROUP_DIR/tasks" 2>/dev/null || echo 'N/A')"
-            echo ""
-            echo "[agentgateway] ── 已纳入的进程 ──"
-            pids="$(cat "$CGROUP_DIR/tasks" 2>/dev/null)"
-            if [[ -z "$pids" ]]; then
-                echo "[agentgateway]   （无）"
+            if is_cgroup_v2; then
+                # ── V25: cgroup v2 unified ──
+                CGROUP_AGW="/sys/fs/cgroup/agentgateway"
+                CGROUP_AGENTS="$CGROUP_AGW/agents"
+                AGW_SOCK="/run/agentgateway/admit.sock"
+                echo "[agentgateway] 平台:       V25 (cgroup v2 + BPF-LSM)"
+                echo "[agentgateway] 路径:       $CGROUP_AGENTS"
+                echo "[agentgateway] IPC socket: $AGW_SOCK $([[ -S "$AGW_SOCK" ]] && echo '(ready)' || echo '(not found)')"
+                if [[ ! -d "$CGROUP_AGENTS" ]]; then
+                    echo "[agentgateway] 状态:       未创建（请先运行 ./start.sh setup）"
+                    exit 0
+                fi
+                echo ""
+                echo "[agentgateway] ── 已注册的 Agent ──"
+                agent_dirs=()
+                while IFS= read -r d; do
+                    agent_dirs+=("$d")
+                done < <(find "$CGROUP_AGENTS" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort)
+                if [[ ${#agent_dirs[@]} -eq 0 ]]; then
+                    echo "[agentgateway]   （无）"
+                else
+                    printf "%-40s %-8s %-20s %s\n" "Agent ID" "PID" "进程名" "完整路径"
+                    printf "%-40s %-8s %-20s %s\n" "--------" "---" "------" "-------"
+                    for d in "${agent_dirs[@]}"; do
+                        aid="$(basename "$d")"
+                        pids="$(cat "$d/cgroup.procs" 2>/dev/null)"
+                        if [[ -z "$pids" ]]; then
+                            printf "%-40s %-8s %-20s %s\n" "$aid" "-" "(已退出)" "-"
+                        else
+                            seen=""
+                            for pid in $pids; do
+                                case " $seen " in *" $pid "*) continue ;; esac
+                                seen="$seen $pid"
+                                comm="$(cat /proc/$pid/comm 2>/dev/null || echo '?')"
+                                exe="$(readlink /proc/$pid/exe 2>/dev/null || echo '?')"
+                                printf "%-40s %-8s %-20s %s\n" "$aid" "$pid" "$comm" "$exe"
+                            done
+                        fi
+                    done
+                fi
             else
-                printf "%-8s %-20s %s\n" "PID" "进程名" "完整路径"
-                printf "%-8s %-20s %s\n" "---" "------" "-------"
-                # iterate, deduplicate by Tgid (show main thread only)
-                seen_tgids=""
-                for pid in $pids; do
-                    tgid="$(awk '/^Tgid:/{print $2}' /proc/$pid/status 2>/dev/null)"
-                    [[ -z "$tgid" ]] && tgid="$pid"
-                    # skip if this tgid was already seen (sub-thread of same process)
-                    case " $seen_tgids " in
-                        *" $tgid "*) continue ;;
-                    esac
-                    seen_tgids="$seen_tgids $tgid"
-                    comm="$(cat /proc/$tgid/comm 2>/dev/null || echo '?')"
-                    exe="$(readlink /proc/$tgid/exe 2>/dev/null || echo '?')"
-                    printf "%-8s %-20s %s\n" "$tgid" "$comm" "$exe"
-                done
+                # ── V20: cgroup v1 net_cls ──
+                CGROUP_DIR="/sys/fs/cgroup/net_cls/agentgateway"
+                echo "[agentgateway] 平台:       V20 (cgroup v1 net_cls)"
+                echo "[agentgateway] 路径:       $CGROUP_DIR"
+                if [[ ! -d "$CGROUP_DIR" ]]; then
+                    echo "[agentgateway] 状态:       未创建（请先运行 ./start.sh setup）"
+                    exit 0
+                fi
+                echo "[agentgateway] 名称:       agentgateway"
+                classid="$(cat "$CGROUP_DIR/net_cls.classid" 2>/dev/null || echo 'N/A')"
+                echo "[agentgateway] ClassID:    $classid"
+                echo "[agentgateway] tasks 权限: $(stat -c '%a' "$CGROUP_DIR/tasks" 2>/dev/null || echo 'N/A')"
+                echo ""
+                echo "[agentgateway] ── 已纳入的进程 ──"
+                pids="$(cat "$CGROUP_DIR/tasks" 2>/dev/null)"
+                if [[ -z "$pids" ]]; then
+                    echo "[agentgateway]   （无）"
+                else
+                    printf "%-8s %-20s %s\n" "PID" "进程名" "完整路径"
+                    printf "%-8s %-20s %s\n" "---" "------" "-------"
+                    seen_tgids=""
+                    for pid in $pids; do
+                        tgid="$(awk '/^Tgid:/{print $2}' /proc/$pid/status 2>/dev/null)"
+                        [[ -z "$tgid" ]] && tgid="$pid"
+                        case " $seen_tgids " in *" $tgid "*) continue ;; esac
+                        seen_tgids="$seen_tgids $tgid"
+                        comm="$(cat /proc/$tgid/comm 2>/dev/null || echo '?')"
+                        exe="$(readlink /proc/$tgid/exe 2>/dev/null || echo '?')"
+                        printf "%-8s %-20s %s\n" "$tgid" "$comm" "$exe"
+                    done
+                fi
             fi
             echo "[agentgateway] ═══════════════════════════════════════════"
             exit 0
