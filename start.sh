@@ -32,23 +32,8 @@ PROXY_PORT=8444
 
 mkdir -p "$LOG_DIR"
 
-# ─── platform detection ────────────────────────────────────────────────────
-# V25: cgroup v2 unified (/sys/fs/cgroup is cgroup2fs) → nftables + BPF-LSM
-# V20: cgroup v1 net_cls (/sys/fs/cgroup/net_cls/) → iptables-legacy
-is_cgroup_v2() {
-    [[ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" == "cgroup2fs" ]]
-}
-is_v25() { is_cgroup_v2; }
-# ─── helpers ────────────────────────────────────────────────────────────────
-
-# sudo wrapper: use AGW_SUDO_PASS env var (sudo -S) if set, else plain sudo
-agw_sudo() {
-    if [[ -n "${AGW_SUDO_PASS:-}" ]]; then
-        printf '%s\n' "$AGW_SUDO_PASS" | sudo -S -p '' "$@"
-    else
-        sudo "$@"
-    fi
-}
+# ─── shared environment (PATH, AGW_SUDO_PASS, platform detection, agw_sudo) ─
+source "$PROJECT_DIR/agw-env.sh"
 
 # Wait for a TCP port to become connectable (replaces fixed sleep, C20)
 wait_for_port() {

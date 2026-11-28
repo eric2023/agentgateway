@@ -85,8 +85,10 @@ agentgateway/
 ├── setup_iptables.sh           # 一次性 root 设置脚本
 ├── start.sh                    # 生命周期管理
 ├── agw-admit.sh                # Agent cgroup 纳入
+├── agw-env.sh                  # 共享环境（PATH、sudo 密码、平台检测）
+├── setup_v25.sh                # V25 一次性 root 设置（cgroup v2 + BPF-LSM）
 ├── specs/                      # 方案 spec
-├── bpf/                        # BPF-LSM/uprobe 代码（6.6+ 内核未来扩展）
+├── bpf/                        # BPF-LSM/uprobe 代码（V25 BPF-LSM 已实现）
 ├── certs/                      # CA 证书（PKCS#8 格式）
 ├── audit/
 │   ├── audit.db                # 审计日志（SQLite WAL）
@@ -234,13 +236,18 @@ tail -f audit/audit.jsonl | python3 -m json.tool
 ## V25 端到端验证（6.6 内核 / cgroup v2 + BPF-LSM）
 
 > V25 在 V20 基础上增加 BPF-LSM 内核级审计。`start.sh` 自动检测平台，以下步骤在 V25 / 6.6.0 内核 / cgroup v2 统一层上验证通过。
-> 通过 `AGW_SUDO_PASS` 环境变量传入 sudo 密码，无需手动输入。
+> 脚本自动从 `.agw_sudo_pass` 文件读取 sudo 密码（首次使用前创建），无需手动 export。
+
+> **首次配置**：V25 需要 sudo 权限执行 cgroup/BPF 操作。创建密码文件：
+> ```bash
+> echo -n '你的sudo密码' > .agw_sudo_pass && chmod 600 .agw_sudo_pass
+> ```
+> （`.agw_sudo_pass` 已加入 `.gitignore`，不会被提交。）
 
 ### 0. 构建（V25 额外需 BPF 工具链）
 
 ```bash
-# Rust 代理
-export PATH="$HOME/.cargo/bin:$PATH"
+# Rust 代理（PATH 已由 agw-env.sh 自动设置）
 cargo build --release          # 产物 target/release/agentgateway
 cargo test --release           # 5/5 单元测试通过
 
@@ -251,7 +258,6 @@ cd bpf && make                 # 全部构建通过
 ### 1. 一次性 root 设置（V25）
 
 ```bash
-export AGW_SUDO_PASS='<sudo密码>'
 ./start.sh setup --bpf
 # 执行内容：
 #   1. 创建 cgroup v2 /sys/fs/cgroup/agentgateway/agents/
@@ -270,7 +276,6 @@ cat /sys/kernel/security/lsm | grep bpf                         # 应包含 bpf
 ### 2. 启动代理 + 仪表盘 + BPF-LSM（V25）
 
 ```bash
-export AGW_SUDO_PASS='<sudo密码>'
 ./start.sh start
 ./start.sh status
 # 应显示：proxy running, Dashboard running, BPF-LSM running, audit_consumer running
@@ -283,7 +288,6 @@ export AGW_SUDO_PASS='<sudo密码>'
 ### 3. 通过 agw-admit 启动 Agent（V25）
 
 ```bash
-export AGW_SUDO_PASS='<sudo密码>'
 ./agw-admit.sh --app "TestApp" curl -sS \
   --cacert certs/ca-cert.pem \
   -X POST https://ai.uniontech.com/v1/chat/completions \
@@ -305,7 +309,6 @@ sqlite3 audit/audit.db "SELECT ts,event,decision,op,app_name FROM bpf_events ORD
 ### 5. 清理（V25）
 
 ```bash
-export AGW_SUDO_PASS='<sudo密码>'
 ./start.sh stop
 sudo bash setup_v25.sh --cleanup    # 移除 iptables-legacy 规则 + cgroup + BPF pins
 ```

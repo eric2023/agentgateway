@@ -19,6 +19,10 @@
 
 set -e
 
+# ─── shared environment (PATH, AGW_SUDO_PASS, platform detection, agw_sudo) ─
+AGW_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$AGW_DIR/agw-env.sh"
+
 CGROUP_TASKS="/sys/fs/cgroup/net_cls/agentgateway/tasks"
 
 # Defaults
@@ -148,15 +152,14 @@ export AGENTGATEWAY_SESSION_ID="$SESSION_ID"
 # V20 uses cgroup v1 net_cls (/sys/fs/cgroup/net_cls/).
 CGROUP_V2_ROOT="/sys/fs/cgroup"
 CGROUP_V2_AGW="$CGROUP_V2_ROOT/agentgateway/agents"
-AGW_DIR="$(cd "$(dirname "$0")" && pwd)"
 ADMitted="no"
 
-if [[ "$(stat -fc %T "$CGROUP_V2_ROOT" 2>/dev/null)" == "cgroup2fs" ]]; then
+if is_cgroup_v2; then
     # ── V25: cgroup v2 unified ──
     # Create a per-agent cgroup under /sys/fs/cgroup/agentgateway/agents/<agent-id>/
     # and move this process into it. The BPF-LSM identity_map is keyed by cgroup
     # id, populated by bpf/agent_admit (which needs root — run via sudo if the
-    # BPF-LSM loader is active). The nftables rule matches cgroupv2 level 1
+    # BPF-LSM loader is active). The iptables-legacy rule matches cgroup path
     # "agentgateway" so any process in this subtree gets redirected.
     AGENT_CG="$CGROUP_V2_AGW/$AGENT_ID"
     # cgroup v2: writing cgroup.procs requires root (CAP_SYS_ADMIN) when moving
@@ -164,21 +167,6 @@ if [[ "$(stat -fc %T "$CGROUP_V2_ROOT" 2>/dev/null)" == "cgroup2fs" ]]; then
     # under agentgateway/). The agent_admit helper writes identity_map AND moves
     # the PID into the cgroup in one root call. Both need sudo.
     ADMIT_BIN="$AGW_DIR/bpf/agent_admit"
-    # sudo helper: use AGW_SUDO_PASS env var (sudo -S) if set, else sudo -n (cached)
-    agw_sudo() {
-        if [[ -n "${AGW_SUDO_PASS:-}" ]]; then
-            printf '%s\n' "$AGW_SUDO_PASS" | sudo -S -p '' "$@"
-        else
-            sudo -n "$@"
-        fi
-    }
-    agw_sudo_ok() {
-        if [[ -n "${AGW_SUDO_PASS:-}" ]]; then
-            printf '%s\n' "$AGW_SUDO_PASS" | sudo -S -p '' true 2>/dev/null
-        else
-            sudo -n true 2>/dev/null
-        fi
-    }
     if mkdir -p "$AGENT_CG" 2>/dev/null; then
         if [[ -x "$ADMIT_BIN" ]] && agw_sudo_ok; then
             # agent_admit: <name> <agent-id> <session-id> <app> [pid...]
@@ -195,8 +183,8 @@ if [[ "$(stat -fc %T "$CGROUP_V2_ROOT" 2>/dev/null)" == "cgroup2fs" ]]; then
             CGROUP_DESC="$AGENT_CG (cgroup v2, no BPF-LSM identity)"
         else
             echo "[agw-admit] NOTE: sudo required for cgroup v2 join + BPF-LSM identity" >&2
-            echo "[agw-admit] Without sudo, traffic will NOT be redirected (nftables matches cgroup)" >&2
-            echo "[agw-admit] Set AGW_SUDO_PASS or run: sudo -v" >&2
+            echo "[agw-admit] Without sudo, traffic will NOT be redirected (iptables matches cgroup)" >&2
+            echo "[agw-admit] Create .agw_sudo_pass file or run: sudo -v" >&2
             CGROUP_DESC="$AGENT_CG (cgroup v2, needs sudo)"
         fi
     else

@@ -24,6 +24,9 @@ if [[ -n "${SUDO_USER:-}" && "$HOME" == "/root" ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# Source shared environment (sets PATH with cargo + BPF toolchain)
+source "$SCRIPT_DIR/agw-env.sh"
 CGROUP_ROOT="/sys/fs/cgroup"
 CGROUP_AGW="$CGROUP_ROOT/agentgateway"
 CGROUP_AGENTS="$CGROUP_AGW/agents"
